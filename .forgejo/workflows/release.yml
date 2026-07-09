@@ -38,11 +38,24 @@ jobs:
 
       - name: Create Forgejo release
         run: |
-          curl -sf -X POST \
+          # Tolerate a pre-existing release (409) — e.g. when the release was
+          # created via the web UI, which also creates the tag that triggers
+          # this workflow. curl -sf would abort the job silently and skip the
+          # S3 upload below.
+          HTTP=$(curl -s -o /tmp/release-response.json -w "%{http_code}" -X POST \
             "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/releases" \
             -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
             -H "Content-Type: application/json" \
-            -d "{\"tag_name\":\"${GITHUB_REF_NAME}\",\"name\":\"${GITHUB_REF_NAME}\",\"draft\":false,\"prerelease\":false}"
+            -d "{\"tag_name\":\"${GITHUB_REF_NAME}\",\"name\":\"${GITHUB_REF_NAME}\",\"draft\":false,\"prerelease\":false}")
+          if [ "$HTTP" = "409" ]; then
+            echo "Release ${GITHUB_REF_NAME} already exists - skipping creation."
+          elif [ "$HTTP" -lt 200 ] || [ "$HTTP" -ge 300 ]; then
+            echo "Release creation failed with HTTP $HTTP:"
+            cat /tmp/release-response.json
+            exit 1
+          else
+            echo "Release ${GITHUB_REF_NAME} created."
+          fi
 
       - name: Upload package to S3
         env:
