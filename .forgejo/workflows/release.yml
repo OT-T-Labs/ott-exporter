@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          apt-get install -y zip jq
+          curl -fsSL https://dl.min.io/client/mc/release/linux-amd64/mc -o /usr/local/bin/mc
+          chmod +x /usr/local/bin/mc
+
+      - name: Build ZIP
+        run: |
+          PKG=$(jq -r .name package.json)
+          VERSION="${GITHUB_REF_NAME#v}"
+          ZIP="${PKG}-${VERSION}.zip"
+          S3_URL="${{ vars.S3_ENDPOINT }}/${{ vars.S3_BUCKET }}/${PKG}/${VERSION}/${ZIP}"
+          # Point the shipped package.json at its public S3 download URL
+          jq --arg url "$S3_URL" '.url = $url' package.json > package.json.tmp && mv package.json.tmp package.json
+          zip -r "$ZIP" . \
+            --exclude ".git/*" \
+            --exclude ".forgejo/*" \
+            --exclude ".gitignore"
+          {
+            echo "PKG=$PKG"
+            echo "VERSION=$VERSION"
+            echo "ZIP=$ZIP"
+            echo "S3_URL=$S3_URL"
+          } >> "$GITHUB_ENV"
+
+      - name: Create Forgejo release
+        run: |
+          curl -sf -X POST \
+            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/releases" \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"${GITHUB_REF_NAME}\",\"name\":\"${GITHUB_REF_NAME}\",\"draft\":false,\"prerelease\":false}"
+
+      - name: Upload package to S3
+        env:
+          S3_ENDPOINT:   ${{ vars.S3_ENDPOINT }}
+          S3_BUCKET:     ${{ vars.S3_BUCKET }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+        run: |
+          mc alias set ott "$S3_ENDPOINT" "$S3_ACCESS_KEY" "$S3_SECRET_KEY"
+          DEST="ott/${S3_BUCKET}/${PKG}/${VERSION}"
+          mc cp "$ZIP" "${DEST}/${ZIP}"
+          mc cp package.json "${DEST}/package.json"
+          echo "Uploaded ${ZIP} to ${S3_URL}"
