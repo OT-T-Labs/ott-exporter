@@ -11,23 +11,37 @@ Open via **OTT Labs → Tools → OTT Package Exporter**.
 
 1. Recursively collects every asset under the chosen root folders (drag & drop
    folders or assets into the window, or add the current Project selection).
+   Roots may live under `Assets/` or `Packages/`.
 2. Runs `AssetDatabase.GetDependencies` (recursive) over the whole set so
    cross-folder references are never missed.
-3. Force-includes any file whose extension Unity's exporter tends to drop, even
+3. Dependencies that resolve into `Packages/` are handled per package:
+   - **Embedded / local packages** are exported whole — a partial package folder
+     (missing `package.json` or sibling scripts) would not compile after import.
+     Each discovered package gets its own include checkbox in the preview;
+     `com.unity.*` and `com.vrchat.*` default to off since every target project
+     already has them.
+   - **Immutable packages** (registry, git, built-in) are never file-exported.
+     They are listed as external requirements in the preview and in the export
+     summary, so you know what the target project must have installed.
+4. Force-includes any file whose extension Unity's exporter tends to drop, even
    when the dependency walk didn't surface it:
    `.asmdef`, `.asmref`, `.shader`, `.cginc`, `.hlsl`, `.glsl`, `.compute`,
    `.shadergraph`, `.shadersubgraph`, `.raytrace`, `.rsp`, `.inputactions`,
    `.uss`, `.uxml`.
-4. Exports either a standard `.unitypackage` or a plain ZIP that preserves the
-   `Assets/…` folder structure (including `.meta` files).
+5. Exports either a standard `.unitypackage` or a plain ZIP that preserves the
+   `Assets/…` and `Packages/…` folder structure (including `.meta` files).
 
 ## Features
 
-- Multiple export roots plus an explicit exclude list (single assets or whole folders).
+- Multiple export roots plus an explicit exclude list (single assets or whole
+  folders, under `Assets/` or `Packages/`).
 - Optional dependency collection (toggle off for a strict folder export).
-- "Collect Assets" preview of the exact file list before exporting.
-- Assets from `Packages/` are filtered out automatically — only project-local
-  `Assets/…` paths are exported.
+- Optional package-dependency collection ("Include Package Deps"): embedded and
+  local packages needed by the export are bundled whole; immutable ones are
+  reported as external requirements. Explicitly added `Packages/…` roots are
+  always exported regardless of the toggle.
+- "Collect Assets" preview of the exact file list before exporting, including
+  per-package include checkboxes.
 
 ## Install
 

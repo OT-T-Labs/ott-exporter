@@ -1,8 +1,8 @@
 {
   "name": "de.ott-labs.ott-exporter",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "displayName": "OTT Package Exporter",
-  "description": "A more thorough UnityPackage/ZIP exporter for Unity. Collects assets recursively via AssetDatabase.GetDependencies and force-includes files Unity's built-in exporter tends to drop: shaders, .cginc/.hlsl includes, .asmdef/.asmref, compute shaders, UI Toolkit assets and more.",
+  "description": "A more thorough UnityPackage/ZIP exporter for Unity. Collects assets recursively via AssetDatabase.GetDependencies, bundles embedded/local packages the export depends on (immutable packages are reported as external requirements), and force-includes files Unity's built-in exporter tends to drop: shaders, .cginc/.hlsl includes, .asmdef/.asmref, compute shaders, UI Toolkit assets and more.",
   "unity": "2022.3",
   "license": "MIT",
   "author": {
@@ -10,5 +10,5 @@
     "url": "https://ott-labs.de"
   },
   "vpmDependencies": {},
-  "url": "https://s3.ott-labs.de/ott-labs/de.ott-labs.ott-exporter/1.0.0/de.ott-labs.ott-exporter-1.0.0.zip"
+  "url": "https://s3.ott-labs.de/ott-labs/de.ott-labs.ott-exporter/1.1.0/de.ott-labs.ott-exporter-1.1.0.zip"
 }

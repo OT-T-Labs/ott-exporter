@@ -4,6 +4,8 @@ using System.IO.Compression;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
+using PackageInfo = UnityEditor.PackageManager.PackageInfo;
+using PackageSource = UnityEditor.PackageManager.PackageSource;
 
 namespace OTTLabs.Editor
 {
@@ -13,12 +15,17 @@ namespace OTTLabs.Editor
     /// .compute shaders, ScriptableObject assets referenced only via GUID, etc.
     ///
     /// Strategy:
-    ///   1. Recursively collect every asset path under the chosen root folders.
+    ///   1. Recursively collect every asset path under the chosen root folders
+    ///      (Assets/… or Packages/…).
     ///   2. Run AssetDatabase.GetDependencies (recursive) over the whole set so
     ///      cross-folder references are never missed.
-    ///   3. Force-include any file whose extension is on the "always include" list
+    ///   3. Dependencies that resolve into Packages/ are handled by package:
+    ///      embedded/local packages are exported whole (a partial package folder
+    ///      would not compile after import), immutable packages (registry, git,
+    ///      built-in) are reported as external requirements instead.
+    ///   4. Force-include any file whose extension is on the "always include" list
     ///      even if GetDependencies didn't surface it (Unity skips some types).
-    ///   4. Export via AssetDatabase.ExportPackage.
+    ///   5. Export via AssetDatabase.ExportPackage.
     /// </summary>
     public class OTTExporterWindow : EditorWindow
     {
@@ -41,6 +48,19 @@ namespace OTTLabs.Editor
 
         // Result of the last "Collect" run.
         private List<string> _collectedPaths = new List<string>();
+
+        // Mutable (embedded/local) packages the dependency walk landed in,
+        // package name → info. Populated by CollectAssets.
+        private readonly SortedDictionary<string, PackageInfo> _discoveredPackages =
+            new SortedDictionary<string, PackageInfo>(System.StringComparer.OrdinalIgnoreCase);
+
+        // Per-package include decision for _discoveredPackages (sticky for the session).
+        private readonly Dictionary<string, bool> _packageInclude =
+            new Dictionary<string, bool>(System.StringComparer.OrdinalIgnoreCase);
+
+        // Immutable packages the export depends on but that cannot be file-exported.
+        private List<string> _externalPackages = new List<string>();
+
         private Vector2 _rootScroll;
         private Vector2 _excludeScroll;
         private Vector2 _previewScroll;
@@ -49,6 +69,7 @@ namespace OTTLabs.Editor
 
         private string _packageName = "MyPackage";
         private bool _includeDependencies = true;
+        private bool _includePackageDeps = true;
         private bool _showPreview = false;
         private ExportFormat _exportFormat = ExportFormat.UnityPackage;
 
@@ -80,8 +101,8 @@ namespace OTTLabs.Editor
             EditorGUILayout.Space(4);
             EditorGUILayout.LabelField("OT&T Package Exporter", EditorStyles.boldLabel);
             EditorGUILayout.HelpBox(
-                "Drag folders or assets from the Project window into the list below, " +
-                "then click Collect to preview what will be exported.",
+                "Drag folders or assets from the Project window (Assets/ or Packages/) " +
+                "into the list below, then click Collect to preview what will be exported.",
                 MessageType.Info);
 
             EditorGUILayout.Space(6);
@@ -95,10 +116,18 @@ namespace OTTLabs.Editor
                     "Run GetDependencies() to pull in assets referenced by the selected files."),
                 _includeDependencies);
 
+            _includePackageDeps = EditorGUILayout.Toggle(
+                new GUIContent("Include Package Deps",
+                    "When dependencies resolve into Packages/: embedded and local packages are " +
+                    "exported whole (a partial package folder would not compile after import); " +
+                    "immutable packages (registry, git, built-in) are listed as external " +
+                    "requirements instead. Explicitly added Packages/ roots are always exported."),
+                _includePackageDeps);
+
             _exportFormat = (ExportFormat)EditorGUILayout.EnumPopup(
                 new GUIContent("Export Format",
                     "UnityPackage: standard .unitypackage importable by Unity.\n" +
-                    "Zip: plain ZIP preserving the Assets/… folder structure."),
+                    "Zip: plain ZIP preserving the Assets/… and Packages/… folder structure."),
                 _exportFormat);
 
             EditorGUILayout.Space(6);
@@ -181,6 +210,8 @@ namespace OTTLabs.Editor
 
             if (_showPreview && _collectedPaths != null)
             {
+                DrawPackageSection();
+
                 EditorGUILayout.Space(4);
                 EditorGUILayout.LabelField(
                     $"Preview — {_collectedPaths.Count} asset(s) will be exported:",
@@ -200,6 +231,41 @@ namespace OTTLabs.Editor
             if (GUILayout.Button(exportLabel, GUILayout.Height(36)))
                 DoExport();
             GUI.enabled = true;
+        }
+
+        // Per-package include toggles plus the list of external (immutable) packages
+        // the export depends on. Shown once Collect has run.
+        private void DrawPackageSection()
+        {
+            if (_discoveredPackages.Count > 0)
+            {
+                EditorGUILayout.Space(4);
+                EditorGUILayout.LabelField(
+                    "Packages pulled in as dependencies (exported whole):",
+                    EditorStyles.boldLabel);
+
+                foreach (var kv in _discoveredPackages)
+                {
+                    var include = _packageInclude.TryGetValue(kv.Key, out var v) && v;
+                    var next = EditorGUILayout.ToggleLeft(
+                        $"{kv.Key}@{kv.Value.version} ({kv.Value.source})", include);
+                    if (next != include)
+                    {
+                        _packageInclude[kv.Key] = next;
+                        _collectedPaths = CollectAssets();
+                    }
+                }
+            }
+
+            if (_externalPackages.Count > 0)
+            {
+                EditorGUILayout.Space(4);
+                EditorGUILayout.LabelField(
+                    "External packages required (immutable — install via VCC/UPM, not exported):",
+                    EditorStyles.boldLabel);
+                foreach (var s in _externalPackages)
+                    EditorGUILayout.LabelField("• " + s, EditorStyles.label);
+            }
         }
 
         // ── Drop area ────────────────────────────────────────────────────────────
@@ -252,10 +318,19 @@ namespace OTTLabs.Editor
             _showPreview = false;
         }
 
+        // Accept project-local Assets/ paths and Packages/ paths (a specific
+        // package or something inside one — not the bare "Packages" folder).
+        private static bool IsExportablePath(string path)
+        {
+            return path == "Assets"
+                || path.StartsWith("Assets/")
+                || path.StartsWith("Packages/");
+        }
+
         private void AddRootPath(string path)
         {
             path = path.Replace('\\', '/');
-            if (!path.StartsWith("Assets/") && path != "Assets")
+            if (!IsExportablePath(path))
                 return;
             if (!_rootPaths.Contains(path))
                 _rootPaths.Add(path);
@@ -264,7 +339,7 @@ namespace OTTLabs.Editor
         private void AddExcludePath(string path)
         {
             path = path.Replace('\\', '/');
-            if (!path.StartsWith("Assets/") && path != "Assets")
+            if (!IsExportablePath(path))
                 return;
             if (!_excludePaths.Contains(path))
                 _excludePaths.Add(path);
@@ -292,11 +367,51 @@ namespace OTTLabs.Editor
             }
         }
 
+        // Map a project-relative asset path to an absolute path on disk. Handles
+        // Packages/ paths via the Package Manager (works for cached immutable
+        // packages whose files live outside the project folder). Returns null when
+        // the path cannot be resolved.
+        private static string AssetPathToAbsolute(string assetPath)
+        {
+            assetPath = assetPath.Replace('\\', '/');
+            if (assetPath.StartsWith("Packages/"))
+            {
+                var info = PackageInfo.FindForAssetPath(assetPath);
+                if (info == null)
+                    return null;
+                var resolved = info.resolvedPath.Replace('\\', '/').TrimEnd('/');
+                if (assetPath.Length == info.assetPath.Length)
+                    return resolved;
+                return resolved + assetPath.Substring(info.assetPath.Length);
+            }
+
+            var projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."))
+                .Replace('\\', '/').TrimEnd('/');
+            return projectRoot + "/" + assetPath;
+        }
+
+        // Embedded and local packages are the only ones whose files can be
+        // meaningfully re-imported into another project.
+        private static bool IsMutablePackage(PackageInfo info)
+        {
+            return info.source == PackageSource.Embedded
+                || info.source == PackageSource.Local;
+        }
+
+        // Default include decision for a dependency-discovered package: skip SDK
+        // packages every target project already has; include everything else.
+        private static bool DefaultPackageInclude(string packageName)
+        {
+            return !packageName.StartsWith("com.unity.", System.StringComparison.OrdinalIgnoreCase)
+                && !packageName.StartsWith("com.vrchat.", System.StringComparison.OrdinalIgnoreCase);
+        }
+
         // ── Collection logic ─────────────────────────────────────────────────────
 
         private List<string> CollectAssets()
         {
-            var allUnderRoots = new HashSet<string>();
+            // Paths coming straight from explicit export roots — always kept.
+            var explicitPaths = new HashSet<string>();
 
             foreach (var root in _rootPaths)
             {
@@ -308,25 +423,83 @@ namespace OTTLabs.Editor
                     {
                         var p = AssetDatabase.GUIDToAssetPath(guid);
                         if (!string.IsNullOrEmpty(p))
-                            allUnderRoots.Add(p);
+                            explicitPaths.Add(p);
                     }
                 }
                 else if (!string.IsNullOrEmpty(root))
                 {
                     // Single asset
-                    allUnderRoots.Add(root);
+                    explicitPaths.Add(root);
                 }
             }
 
-            var result = new HashSet<string>(allUnderRoots);
+            var result = new HashSet<string>(explicitPaths);
 
             // ── Dependency pass ───────────────────────────────────────────────
-            if (_includeDependencies)
+            if (_includeDependencies && explicitPaths.Count > 0)
             {
-                var deps = AssetDatabase.GetDependencies(allUnderRoots.ToArray(), recursive: true);
+                var deps = AssetDatabase.GetDependencies(explicitPaths.ToArray(), recursive: true);
                 foreach (var d in deps)
                     result.Add(d);
             }
+
+            // ── Packages pass ─────────────────────────────────────────────────
+            // Dependency-discovered Packages/ paths are decided per package;
+            // explicitly rooted ones always stay.
+            _discoveredPackages.Clear();
+            var externalDeps = new SortedDictionary<string, string>(System.StringComparer.OrdinalIgnoreCase);
+
+            foreach (var p in result.Where(x => x.StartsWith("Packages/")).ToList())
+            {
+                if (explicitPaths.Contains(p))
+                    continue;
+
+                var info = PackageInfo.FindForAssetPath(p);
+                if (info == null || !_includePackageDeps)
+                {
+                    result.Remove(p);
+                    continue;
+                }
+
+                if (!IsMutablePackage(info))
+                {
+                    externalDeps[info.name] = $"{info.name}@{info.version} ({info.source})";
+                    result.Remove(p);
+                    continue;
+                }
+
+                if (!_packageInclude.TryGetValue(info.name, out var include))
+                {
+                    include = DefaultPackageInclude(info.name);
+                    _packageInclude[info.name] = include;
+                }
+                _discoveredPackages[info.name] = info;
+
+                if (!include)
+                    result.Remove(p);
+            }
+
+            // Whole-package expansion for included packages: a partial package
+            // folder (missing package.json or sibling scripts) breaks compilation
+            // in the target project, so ship everything under the package root.
+            foreach (var kv in _discoveredPackages)
+            {
+                if (!_packageInclude[kv.Key])
+                    continue;
+
+                foreach (var guid in AssetDatabase.FindAssets("", new[] { kv.Value.assetPath }))
+                {
+                    var p = AssetDatabase.GUIDToAssetPath(guid);
+                    if (!string.IsNullOrEmpty(p))
+                        result.Add(p);
+                }
+
+                var manifest = kv.Value.assetPath + "/package.json";
+                if (!string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(manifest)))
+                    result.Add(manifest);
+            }
+
+            _externalPackages = externalDeps.Values.ToList();
 
             // ── Force-include pass ────────────────────────────────────────────
             // Unity's GetDependencies doesn't always walk .asmdef, .shader include
@@ -336,8 +509,8 @@ namespace OTTLabs.Editor
                 if (!AssetDatabase.IsValidFolder(root))
                     continue;
 
-                var absRoot = Path.GetFullPath(root);
-                if (!Directory.Exists(absRoot))
+                var absRoot = AssetPathToAbsolute(root)?.TrimEnd('/');
+                if (absRoot == null || !Directory.Exists(absRoot))
                     continue;
 
                 foreach (var file in Directory.EnumerateFiles(absRoot, "*", SearchOption.AllDirectories))
@@ -348,21 +521,18 @@ namespace OTTLabs.Editor
                     if (!ForceIncludeExtensions.Contains(ext))
                         continue;
 
-                    // Convert absolute path back to a project-relative "Assets/…" path.
-                    var rel = "Assets" + file
-                        .Replace('\\', '/')
-                        .Substring(Application.dataPath.Length);
+                    // Convert absolute path back to a project-relative path.
+                    var rel = root + file.Replace('\\', '/').Substring(absRoot.Length);
 
                     if (!string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(rel)))
                         result.Add(rel);
                 }
             }
 
-            // Remove folder entries and anything from the Packages/ cache —
-            // ExportPackage wants project-local asset paths only.
+            // Remove folder entries — ExportPackage wants file paths only.
             // Also strip anything under an excluded path.
             var final = result
-                .Where(p => !AssetDatabase.IsValidFolder(p) && !p.StartsWith("Packages/"))
+                .Where(p => !AssetDatabase.IsValidFolder(p))
                 .Where(p => !IsExcluded(p))
                 .OrderBy(p => p)
                 .ToList();
@@ -400,6 +570,14 @@ namespace OTTLabs.Editor
                 DoExportUnityPackage(paths, name);
         }
 
+        private string ExternalDepsNote()
+        {
+            if (_externalPackages.Count == 0)
+                return "";
+            return "\n\nRequires these packages in the target project (not exported):\n"
+                + string.Join("\n", _externalPackages);
+        }
+
         private void DoExportUnityPackage(List<string> paths, string name)
         {
             var savePath = EditorUtility.SaveFilePanel("Save Unity Package", "", name, "unitypackage");
@@ -411,7 +589,8 @@ namespace OTTLabs.Editor
                 EditorUtility.DisplayProgressBar("OTT Exporter", "Exporting package…", 0f);
                 AssetDatabase.ExportPackage(paths.ToArray(), savePath, ExportPackageOptions.Default);
                 EditorUtility.ClearProgressBar();
-                EditorUtility.DisplayDialog("OTT Exporter", $"Exported {paths.Count} assets to:\n{savePath}", "OK");
+                EditorUtility.DisplayDialog("OTT Exporter",
+                    $"Exported {paths.Count} assets to:\n{savePath}" + ExternalDepsNote(), "OK");
                 _collectedPaths = paths;
                 _showPreview = true;
             }
@@ -435,22 +614,22 @@ namespace OTTLabs.Editor
 
             try
             {
-                // dataPath is "<project>/Assets" — parent is the project root.
-                var projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."))
-                    .Replace('\\', '/').TrimEnd('/') + '/';
-
                 using (var zip = ZipFile.Open(savePath, ZipArchiveMode.Create))
                 {
                     for (int i = 0; i < paths.Count; i++)
                     {
-                        var assetPath = paths[i]; // e.g. "Assets/Foo/Bar.shader"
+                        var assetPath = paths[i]; // e.g. "Assets/Foo/Bar.shader" or "Packages/com.foo/Bar.cs"
                         EditorUtility.DisplayProgressBar(
                             "OTT Exporter",
                             $"Zipping {Path.GetFileName(assetPath)}…",
                             (float)i / paths.Count);
 
-                        // Add the asset file itself.
-                        var absAsset = projectRoot + assetPath;
+                        // Add the asset file itself. Packages/ paths are resolved
+                        // through the Package Manager so the entry keeps its
+                        // project-relative path inside the archive.
+                        var absAsset = AssetPathToAbsolute(assetPath);
+                        if (absAsset == null)
+                            continue;
                         if (File.Exists(absAsset))
                             zip.CreateEntryFromFile(absAsset, assetPath, System.IO.Compression.CompressionLevel.Optimal);
 
@@ -462,7 +641,8 @@ namespace OTTLabs.Editor
                 }
 
                 EditorUtility.ClearProgressBar();
-                EditorUtility.DisplayDialog("OTT Exporter", $"Exported {paths.Count} assets to:\n{savePath}", "OK");
+                EditorUtility.DisplayDialog("OTT Exporter",
+                    $"Exported {paths.Count} assets to:\n{savePath}" + ExternalDepsNote(), "OK");
                 _collectedPaths = paths;
                 _showPreview = true;
             }
