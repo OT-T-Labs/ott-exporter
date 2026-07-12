@@ -28,7 +28,20 @@ Open via **OTT Labs → Tools → OTT Package Exporter**.
    `.asmdef`, `.asmref`, `.shader`, `.cginc`, `.hlsl`, `.glsl`, `.compute`,
    `.shadergraph`, `.shadersubgraph`, `.raytrace`, `.rsp`, `.inputactions`,
    `.uss`, `.uxml`.
-5. Exports either a standard `.unitypackage` or a plain ZIP that preserves the
+5. Optionally **relocates package content to `Assets/`** ("Relocate Packages →
+   Assets"): every `Packages/<package>/…` path is rewritten to
+   `Assets/<Package Name>/…` at export time. GUIDs and `.meta` files are
+   untouched, so all references keep working — Unity links by GUID, not by
+   path. This makes package content importable as regular assets (even where
+   `Packages/` entries would be skipped), lets packages be exported
+   individually, and makes **immutable** packages exportable as well (they
+   become editable assets, no longer a package). Since
+   `AssetDatabase.ExportPackage` cannot rewrite paths, relocated
+   `.unitypackage` files are written by the tool itself (gzipped tar of
+   `guid/asset` + `guid/asset.meta` + `guid/pathname` entries — no preview
+   thumbnails in the import dialog). Don't import the result into a project
+   that still has the package installed, or the GUIDs will collide.
+6. Exports either a standard `.unitypackage` or a plain ZIP that preserves the
    `Assets/…` and `Packages/…` folder structure (including `.meta` files).
 
 ## Features
@@ -40,6 +53,9 @@ Open via **OTT Labs → Tools → OTT Package Exporter**.
   local packages needed by the export are bundled whole; immutable ones are
   reported as external requirements. Explicitly added `Packages/…` roots are
   always exported regardless of the toggle.
+- Optional relocation ("Relocate Packages → Assets"): exported package content
+  lands under `Assets/<Package Name>/…` instead of `Packages/…`, with GUIDs
+  preserved so references survive. Also unlocks exporting immutable packages.
 - "Collect Assets" preview of the exact file list before exporting, including
   per-package include checkboxes.
 

@@ -25,7 +25,11 @@ namespace OTTLabs.Editor
     ///      built-in) are reported as external requirements instead.
     ///   4. Force-include any file whose extension is on the "always include" list
     ///      even if GetDependencies didn't surface it (Unity skips some types).
-    ///   5. Export via AssetDatabase.ExportPackage.
+    ///   5. Export via AssetDatabase.ExportPackage — or, when "Relocate Packages →
+    ///      Assets" is on, via a self-written .unitypackage (gzipped tar of
+    ///      guid/asset + guid/asset.meta + guid/pathname entries) so Packages/…
+    ///      paths can be rewritten to Assets/<Package Name>/… on the way out.
+    ///      GUIDs and .meta files are untouched, so references keep working.
     /// </summary>
     public class OTTExporterWindow : EditorWindow
     {
@@ -70,6 +74,7 @@ namespace OTTLabs.Editor
         private string _packageName = "MyPackage";
         private bool _includeDependencies = true;
         private bool _includePackageDeps = true;
+        private bool _relocateToAssets = false;
         private bool _showPreview = false;
         private ExportFormat _exportFormat = ExportFormat.UnityPackage;
 
@@ -123,6 +128,22 @@ namespace OTTLabs.Editor
                     "immutable packages (registry, git, built-in) are listed as external " +
                     "requirements instead. Explicitly added Packages/ roots are always exported."),
                 _includePackageDeps);
+
+            var relocate = EditorGUILayout.Toggle(
+                new GUIContent("Relocate Packages → Assets",
+                    "Rewrite Packages/<package>/… paths to Assets/<Package Name>/… at export " +
+                    "time. GUIDs and .meta files are unchanged, so references keep working. " +
+                    "Package content becomes regular assets in the target project (importable " +
+                    "even where Packages/ entries would be skipped), and immutable packages " +
+                    "become exportable too. Don't import the result into a project that still " +
+                    "has the package installed — the GUIDs would collide."),
+                _relocateToAssets);
+            if (relocate != _relocateToAssets)
+            {
+                _relocateToAssets = relocate;
+                if (_showPreview)
+                    _collectedPaths = CollectAssets();
+            }
 
             _exportFormat = (ExportFormat)EditorGUILayout.EnumPopup(
                 new GUIContent("Export Format",
@@ -219,7 +240,7 @@ namespace OTTLabs.Editor
 
                 _previewScroll = EditorGUILayout.BeginScrollView(_previewScroll, GUILayout.Height(160));
                 foreach (var p in _collectedPaths)
-                    EditorGUILayout.LabelField(p, EditorStyles.label);
+                    EditorGUILayout.LabelField(_relocateToAssets ? RelocatePackagePath(p) : p, EditorStyles.label);
                 EditorGUILayout.EndScrollView();
             }
 
@@ -241,7 +262,9 @@ namespace OTTLabs.Editor
             {
                 EditorGUILayout.Space(4);
                 EditorGUILayout.LabelField(
-                    "Packages pulled in as dependencies (exported whole):",
+                    _relocateToAssets
+                        ? "Packages pulled in as dependencies (exported whole under Assets/):"
+                        : "Packages pulled in as dependencies (exported whole):",
                     EditorStyles.boldLabel);
 
                 foreach (var kv in _discoveredPackages)
@@ -261,7 +284,7 @@ namespace OTTLabs.Editor
             {
                 EditorGUILayout.Space(4);
                 EditorGUILayout.LabelField(
-                    "External packages required (immutable — install via VCC/UPM, not exported):",
+                    "Packages required but not exported (install via VCC/UPM):",
                     EditorStyles.boldLabel);
                 foreach (var s in _externalPackages)
                     EditorGUILayout.LabelField("• " + s, EditorStyles.label);
@@ -406,6 +429,140 @@ namespace OTTLabs.Editor
                 && !packageName.StartsWith("com.vrchat.", System.StringComparison.OrdinalIgnoreCase);
         }
 
+        // ── Relocation (Packages → Assets) ───────────────────────────────────────
+
+        // Rewrite "Packages/<package>/rest" to "Assets/<Package Display Name>/rest".
+        // Non-package paths pass through unchanged. Only the path moves — GUIDs and
+        // .meta files stay as they are, so references to and from the assets survive.
+        private static string RelocatePackagePath(string assetPath)
+        {
+            assetPath = assetPath.Replace('\\', '/');
+            if (!assetPath.StartsWith("Packages/"))
+                return assetPath;
+
+            var rootEnd = assetPath.IndexOf('/', "Packages/".Length);
+            var pkgName = rootEnd < 0
+                ? assetPath.Substring("Packages/".Length)
+                : assetPath.Substring("Packages/".Length, rootEnd - "Packages/".Length);
+
+            var info = PackageInfo.FindForAssetPath(assetPath);
+            var target = info != null && !string.IsNullOrEmpty(info.displayName)
+                ? info.displayName
+                : pkgName;
+            foreach (var c in Path.GetInvalidFileNameChars())
+                target = target.Replace(c, '_');
+            target = target.Trim();
+            if (target.Length == 0)
+                target = pkgName;
+
+            return rootEnd < 0 ? "Assets/" + target : "Assets/" + target + assetPath.Substring(rootEnd);
+        }
+
+        // ── UnityPackage writer ──────────────────────────────────────────────────
+        // A .unitypackage is a gzipped tar whose entries are, per asset GUID:
+        //   <guid>/asset       raw file bytes (absent for folders)
+        //   <guid>/asset.meta  the .meta text
+        //   <guid>/pathname    the project-relative path Unity restores the file to
+        // AssetDatabase.ExportPackage always writes the asset-database path, so
+        // relocation needs this hand-rolled writer. Folder entries carry their .meta
+        // (and thus GUID) so references to folders survive too; the relocation root
+        // itself (the package root) has no .meta and gets a fresh GUID on import.
+
+        private static void WriteUnityPackage(List<string> assetPaths, string savePath, bool relocate)
+        {
+            // Ancestor folders, deepest first so lookups can stop early.
+            var folders = new SortedDictionary<string, string>(System.StringComparer.Ordinal);
+            var entries = new List<KeyValuePair<string, string>>(); // original → rewritten
+
+            foreach (var raw in assetPaths)
+            {
+                var p = raw.Replace('\\', '/');
+                entries.Add(new KeyValuePair<string, string>(p, relocate ? RelocatePackagePath(p) : p));
+
+                var dir = p;
+                while (true)
+                {
+                    var i = dir.LastIndexOf('/');
+                    if (i <= 0)
+                        break;
+                    dir = dir.Substring(0, i);
+                    if (dir == "Assets" || dir == "Packages")
+                        break;
+                    // Package roots have no .meta of their own — stop above them.
+                    if (dir.StartsWith("Packages/") && dir.IndexOf('/', "Packages/".Length) < 0)
+                        break;
+                    if (folders.ContainsKey(dir))
+                        break; // ancestors of this dir are already recorded
+                    folders[dir] = relocate ? RelocatePackagePath(dir) : dir;
+                }
+            }
+
+            foreach (var kv in folders)
+                entries.Add(kv);
+
+            using (var fileStream = new FileStream(savePath, FileMode.Create, FileAccess.Write))
+            using (var gzip = new GZipStream(fileStream, System.IO.Compression.CompressionLevel.Optimal))
+            {
+                foreach (var entry in entries)
+                {
+                    var guid = AssetDatabase.AssetPathToGUID(entry.Key);
+                    if (string.IsNullOrEmpty(guid))
+                        continue;
+                    var abs = AssetPathToAbsolute(entry.Key);
+                    if (abs == null)
+                        continue;
+
+                    if (File.Exists(abs))
+                        WriteTarEntry(gzip, guid + "/asset", File.ReadAllBytes(abs));
+                    if (File.Exists(abs + ".meta"))
+                        WriteTarEntry(gzip, guid + "/asset.meta", File.ReadAllBytes(abs + ".meta"));
+                    WriteTarEntry(gzip, guid + "/pathname", System.Text.Encoding.UTF8.GetBytes(entry.Value));
+                }
+
+                // Tar end-of-archive marker: two zero blocks.
+                var zero = new byte[1024];
+                gzip.Write(zero, 0, zero.Length);
+            }
+        }
+
+        private static void WriteTarEntry(Stream stream, string name, byte[] data)
+        {
+            var header = new byte[512];
+
+            var nameBytes = System.Text.Encoding.UTF8.GetBytes(name);
+            System.Array.Copy(nameBytes, header, System.Math.Min(nameBytes.Length, 100));
+
+            WriteTarField(header, 100, "0000644");                                         // mode
+            WriteTarField(header, 108, "0000000");                                         // uid
+            WriteTarField(header, 116, "0000000");                                         // gid
+            WriteTarField(header, 124, System.Convert.ToString(data.Length, 8).PadLeft(11, '0')); // size
+            WriteTarField(header, 136, "00000000000");                                     // mtime
+            for (int i = 148; i < 156; i++) header[i] = (byte)' ';                          // chksum placeholder
+            header[156] = (byte)'0';                                                        // typeflag: regular file
+            WriteTarField(header, 257, "ustar");                                            // magic (NUL-terminated)
+            header[263] = (byte)'0';                                                        // version
+            header[264] = (byte)'0';
+
+            long sum = 0;
+            foreach (var b in header)
+                sum += b;
+            WriteTarField(header, 148, System.Convert.ToString(sum, 8).PadLeft(6, '0'));    // chksum: 6 digits
+            header[154] = 0;                                                                //  + NUL
+            header[155] = (byte)' ';                                                        //  + space
+
+            stream.Write(header, 0, 512);
+            stream.Write(data, 0, data.Length);
+            var pad = (512 - data.Length % 512) % 512;
+            if (pad > 0)
+                stream.Write(new byte[pad], 0, pad);
+        }
+
+        private static void WriteTarField(byte[] header, int offset, string value)
+        {
+            var bytes = System.Text.Encoding.ASCII.GetBytes(value);
+            System.Array.Copy(bytes, 0, header, offset, bytes.Length);
+        }
+
         // ── Collection logic ─────────────────────────────────────────────────────
 
         private List<string> CollectAssets()
@@ -461,7 +618,10 @@ namespace OTTLabs.Editor
                     continue;
                 }
 
-                if (!IsMutablePackage(info))
+                // Immutable packages can't receive files on import — unless the
+                // export relocates them into Assets/, where they become regular
+                // editable assets.
+                if (!IsMutablePackage(info) && !_relocateToAssets)
                 {
                     externalDeps[info.name] = $"{info.name}@{info.version} ({info.source})";
                     result.Remove(p);
@@ -497,6 +657,13 @@ namespace OTTLabs.Editor
                 var manifest = kv.Value.assetPath + "/package.json";
                 if (!string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(manifest)))
                     result.Add(manifest);
+            }
+
+            // Discovered but unchecked packages are still requirements of the export.
+            foreach (var kv in _discoveredPackages)
+            {
+                if (!_packageInclude[kv.Key])
+                    externalDeps[kv.Key] = $"{kv.Key}@{kv.Value.version} ({kv.Value.source})";
             }
 
             _externalPackages = externalDeps.Values.ToList();
@@ -587,7 +754,10 @@ namespace OTTLabs.Editor
             try
             {
                 EditorUtility.DisplayProgressBar("OTT Exporter", "Exporting package…", 0f);
-                AssetDatabase.ExportPackage(paths.ToArray(), savePath, ExportPackageOptions.Default);
+                if (_relocateToAssets && paths.Any(p => p.StartsWith("Packages/")))
+                    WriteUnityPackage(paths, savePath, relocate: true);
+                else
+                    AssetDatabase.ExportPackage(paths.ToArray(), savePath, ExportPackageOptions.Default);
                 EditorUtility.ClearProgressBar();
                 EditorUtility.DisplayDialog("OTT Exporter",
                     $"Exported {paths.Count} assets to:\n{savePath}" + ExternalDepsNote(), "OK");
@@ -626,17 +796,19 @@ namespace OTTLabs.Editor
 
                         // Add the asset file itself. Packages/ paths are resolved
                         // through the Package Manager so the entry keeps its
-                        // project-relative path inside the archive.
+                        // project-relative path inside the archive (or its
+                        // relocated Assets/… path when relocation is on).
                         var absAsset = AssetPathToAbsolute(assetPath);
                         if (absAsset == null)
                             continue;
+                        var entryPath = _relocateToAssets ? RelocatePackagePath(assetPath) : assetPath;
                         if (File.Exists(absAsset))
-                            zip.CreateEntryFromFile(absAsset, assetPath, System.IO.Compression.CompressionLevel.Optimal);
+                            zip.CreateEntryFromFile(absAsset, entryPath, System.IO.Compression.CompressionLevel.Optimal);
 
                         // Also add the companion .meta so Unity can reimport cleanly.
                         var absMeta = absAsset + ".meta";
                         if (File.Exists(absMeta))
-                            zip.CreateEntryFromFile(absMeta, assetPath + ".meta", System.IO.Compression.CompressionLevel.Optimal);
+                            zip.CreateEntryFromFile(absMeta, entryPath + ".meta", System.IO.Compression.CompressionLevel.Optimal);
                     }
                 }
 
