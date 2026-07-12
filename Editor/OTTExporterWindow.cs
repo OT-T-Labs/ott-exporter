@@ -75,6 +75,7 @@ namespace OTTLabs.Editor
         private bool _includeDependencies = true;
         private bool _includePackageDeps = true;
         private bool _relocateToAssets = false;
+        private bool _packagesOnlyNeeded = false;
         private bool _showPreview = false;
         private ExportFormat _exportFormat = ExportFormat.UnityPackage;
 
@@ -143,6 +144,27 @@ namespace OTTLabs.Editor
                 _relocateToAssets = relocate;
                 if (_showPreview)
                     _collectedPaths = CollectAssets();
+            }
+
+            using (new EditorGUI.DisabledScope(!_relocateToAssets))
+            {
+                EditorGUI.indentLevel++;
+                var onlyNeeded = EditorGUILayout.Toggle(
+                    new GUIContent("Only Needed Files",
+                        "Instead of bundling included packages whole, export just the files the " +
+                        "dependency walk actually reached (plus your explicit roots). No " +
+                        "package.json is exported; relocated scripts compile into Assembly-CSharp " +
+                        "in the target project. Best for asset-style packages (shaders, prefabs, " +
+                        "textures) — Unity's dependency walk does not trace script-to-script " +
+                        "references, so code-heavy packages may miss files they need."),
+                    _packagesOnlyNeeded);
+                EditorGUI.indentLevel--;
+                if (onlyNeeded != _packagesOnlyNeeded)
+                {
+                    _packagesOnlyNeeded = onlyNeeded;
+                    if (_showPreview)
+                        _collectedPaths = CollectAssets();
+                }
             }
 
             _exportFormat = (ExportFormat)EditorGUILayout.EnumPopup(
@@ -262,9 +284,11 @@ namespace OTTLabs.Editor
             {
                 EditorGUILayout.Space(4);
                 EditorGUILayout.LabelField(
-                    _relocateToAssets
-                        ? "Packages pulled in as dependencies (exported whole under Assets/):"
-                        : "Packages pulled in as dependencies (exported whole):",
+                    !_relocateToAssets
+                        ? "Packages pulled in as dependencies (exported whole):"
+                        : _packagesOnlyNeeded
+                            ? "Packages pulled in as dependencies (only needed files, under Assets/):"
+                            : "Packages pulled in as dependencies (exported whole under Assets/):",
                     EditorStyles.boldLabel);
 
                 foreach (var kv in _discoveredPackages)
@@ -642,9 +666,13 @@ namespace OTTLabs.Editor
             // Whole-package expansion for included packages: a partial package
             // folder (missing package.json or sibling scripts) breaks compilation
             // in the target project, so ship everything under the package root.
+            // With "Only Needed Files" (relocation only — a trimmed folder under
+            // Packages/ would be a broken UPM package, but trimmed files under
+            // Assets/ are just assets) the dependency-traced files are kept as-is.
+            var trimToNeeded = _relocateToAssets && _packagesOnlyNeeded;
             foreach (var kv in _discoveredPackages)
             {
-                if (!_packageInclude[kv.Key])
+                if (trimToNeeded || !_packageInclude[kv.Key])
                     continue;
 
                 foreach (var guid in AssetDatabase.FindAssets("", new[] { kv.Value.assetPath }))

@@ -41,6 +41,13 @@ Open via **OTT Labs → Tools → OTT Package Exporter**.
    `guid/asset` + `guid/asset.meta` + `guid/pathname` entries — no preview
    thumbnails in the import dialog). Don't import the result into a project
    that still has the package installed, or the GUIDs will collide.
+   With **"Only Needed Files"** the whole-package bundling is skipped and only
+   the files the dependency walk actually reached are exported (no
+   `package.json`; relocated scripts compile into `Assembly-CSharp`). Only
+   available together with relocation — a trimmed folder under `Packages/`
+   would be a broken UPM package, but trimmed files under `Assets/` are just
+   assets. Best for asset-style packages; Unity's dependency walk does not
+   trace script-to-script references, so code-heavy packages may miss files.
 6. Exports either a standard `.unitypackage` or a plain ZIP that preserves the
    `Assets/…` and `Packages/…` folder structure (including `.meta` files).
 
@@ -56,6 +63,8 @@ Open via **OTT Labs → Tools → OTT Package Exporter**.
 - Optional relocation ("Relocate Packages → Assets"): exported package content
   lands under `Assets/<Package Name>/…` instead of `Packages/…`, with GUIDs
   preserved so references survive. Also unlocks exporting immutable packages.
+- Optional trimming ("Only Needed Files", requires relocation): export only the
+  package files the dependency walk reached instead of whole packages.
 - "Collect Assets" preview of the exact file list before exporting, including
   per-package include checkboxes.
 
