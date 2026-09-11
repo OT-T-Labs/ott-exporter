@@ -14,7 +14,9 @@ jobs:
       - name: Install tools
         run: |
           apt-get install -y zip jq
-          curl -fsSL https://dl.min.io/client/mc/release/linux-amd64/mc -o /usr/local/bin/mc
+          # dl.min.io is gone (410, project archived) - pull mc from the GitHub release
+          MC_RELEASE=RELEASE.2025-08-13T08-35-41Z
+          curl -fsSL "https://github.com/minio/mc/releases/download/${MC_RELEASE}/mc.linux-amd64.${MC_RELEASE}" -o /usr/local/bin/mc
           chmod +x /usr/local/bin/mc
 
       - name: Build ZIP
