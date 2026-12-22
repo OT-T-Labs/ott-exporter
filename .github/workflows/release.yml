@@ -1,0 +1,18 @@
+# github.com copy of the release workflow: the shared job in OT-T-Labs/vpm attaches the package
+# ZIP to a GitHub release. The Forgejo twin (.forgejo/workflows) uploads to S3 instead; the
+# server_url guard keeps this one off there.
+name: Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.server_url == 'https://github.com'
+    uses: OT-T-Labs/vpm/.github/workflows/release-package.yml@main
